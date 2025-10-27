@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>PouchDB ↔ CouchDB: Offline-First CRUD Demo</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- PouchDB from CDN -->
+  <script src="https://unpkg.com/pouchdb@7.3.1/dist/pouchdb.min.js"></script>
+  <style>
+    :root { --bg:#0f172a; --panel:#111827; --muted:#94a3b8; --text:#e5e7eb; --accent:#22c55e; --warn:#f59e0b; --err:#ef4444; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); }
+    header { padding: 18px 16px; border-bottom:1px solid #1f2937; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+    header h1 { margin:0; font-size:18px; font-weight:600; }
+    .status { display:flex; gap:10px; align-items:center; font-size:14px; color:var(--muted); }
+    .pill { padding:2px 8px; border-radius:999px; font-weight:600; }
+    .ok { background:#052e1a; color:#86efac; }
+    .pause { background:#2a1a05; color:#facc15; }
+    .bad { background:#3b0a0a; color:#fca5a5; }
+    main { max-width:900px; margin: 24px auto; padding: 0 16px; display:grid; gap:16px; grid-template-columns: 1fr; }
+    form { background:var(--panel); border:1px solid #1f2937; border-radius:14px; padding:14px; display:grid; gap:10px; }
+    form h2 { margin:0 0 2px 0; font-size:16px; }
+    input, textarea { width:100%; background:#0b1220; border:1px solid #1f2937; color:var(--text); border-radius:10px; padding:10px; font-size:14px; }
+    textarea { min-height:88px; resize:vertical; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; }
+    button { appearance:none; border:none; border-radius:10px; padding:10px 12px; font-weight:600; cursor:pointer; }
+    .primary { background:var(--accent); color:#052e1a; }
+    .ghost { background:#0b1220; color:var(--muted); border:1px solid #1f2937; }
+    .danger { background:var(--err); color:#fff; }
+    .cards { display:grid; gap:12px; }
+    .card { background:var(--panel); border:1px solid #1f2937; border-radius:14px; padding:12px; display:grid; gap:8px; }
+    .card h3 { margin:0; font-size:16px; }
+    .meta { font-size:12px; color:var(--muted); }
+    .empty { color:var(--muted); text-align:center; padding:30px; border:1px dashed #1f2937; border-radius:14px; }
+    .hint { font-size:12px; color:var(--muted); }
+    a { color:#93c5fd; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Offline-First Notes (PouchDB ▶ CouchDB)</h1>
+    <div class="status">
+      <span id="net" class="pill pause">checking network…</span>
+      <span id="sync" class="pill pause">sync idle</span>
+      <span class="hint">Tip: go offline, make edits, then come back online.</span>
+    </div>
+  </header>
+
+  <main>
+    <form id="noteForm" autocomplete="off">
+      <h2 id="formTitle">Create note</h2>
+      <input type="text" id="title" placeholder="Title" required />
+      <textarea id="content" placeholder="Write something…" required></textarea>
+      <div class="row">
+        <button type="submit" class="primary" id="saveBtn">Save</button>
+        <button type="button" class="ghost" id="resetBtn" title="Clear form">Clear</button>
+        <span class="hint" id="editHint"></span>
+      </div>
+      <!-- hidden fields for update flow -->
+      <input type="hidden" id="_id" />
+      <input type="hidden" id="_rev" />
+    </form>
+
+    <section>
+      <div class="row" style="justify-content:space-between; align-items:center;">
+        <h2 style="margin:0; font-size:16px;">Your notes</h2>
+        <button id="refreshBtn" class="ghost" title="Reload list">Refresh</button>
+      </div>
+      <div id="list" class="cards"></div>
+    </section>
+
+    <section>
+      <h2 style="font-size:14px; margin:0;">Setup</h2>
+      <p class="hint">
+        Replace <code>REMOTE_COUCH</code> in the script with your CouchDB URL, e.g.
+        <code>http://admin:12345@localhost:5984/pouch_demo</code>.
+        Ensure CORS is enabled in CouchDB and your database exists (CouchDB will auto-create on first sync if allowed).
+      </p>
+    </section>
+  </main>
+
+  <script>
+    // 1) Configure databases
+    const LOCAL_DB_NAME = 'pouch_demo_local';
+    const REMOTE_COUCH  = 'http://admin:12345@localhost:5984/pouch_demo'; // ← change this to your CouchDB
+
+    const db = new PouchDB(LOCAL_DB_NAME);
+    const remote = new PouchDB(REMOTE_COUCH, { skip_setup: false });
+
+    // UI elements
+    const netEl   = document.getElementById('net');
+    const syncEl  = document.getElementById('sync');
+    const listEl  = document.getElementById('list');
+    const form    = document.getElementById('noteForm');
+    const titleEl = document.getElementById('title');
+    const contEl  = document.getElementById('content');
+    const idEl    = document.getElementById('_id');
+    const revEl   = document.getElementById('_rev');
+    const formTitleEl = document.getElementById('formTitle');
+    const editHintEl  = document.getElementById('editHint');
+    const refreshBtn  = document.getElementById('refreshBtn');
+    const resetBtn    = document.getElementById('resetBtn');
+
+    // 2) Connectivity indicator
+    function updateNetworkPill() {
+      if (navigator.onLine) {
+        netEl.textContent = 'online';
+        netEl.className = 'pill ok';
+      } else {
+        netEl.textContent = 'offline';
+        netEl.className = 'pill pause';
+      }
+    }
+    window.addEventListener('online', updateNetworkPill);
+    window.addEventListener('offline', updateNetworkPill);
+    updateNetworkPill();
+
+    // 3) Render list
+    async function renderList() {
+      const res = await db.allDocs({ include_docs: true, descending: false });
+      if (!res.rows.length) {
+        listEl.innerHTML = `<div class="empty">No notes yet. Create your first one above.</div>`;
+        return;
+      }
+      listEl.innerHTML = res.rows.map(row => {
+        const d = row.doc;
+        const updated = d.updatedAt ? new Date(d.updatedAt).toLocaleString() : '';
+        return `
+          <article class="card" data-id="${d._id}">
+            <h3>${escapeHtml(d.title || '(untitled)')}</h3>
+            <div>${nl2br(escapeHtml(d.content || ''))}</div>
+            <div class="meta">_id: <code>${d._id}</code> · rev: <code>${d._rev}</code> · updated: ${updated}</div>
+            <div class="row">
+              <button class="ghost" data-action="edit">Edit</button>
+              <button class="danger" data-action="delete">Delete</button>
+            </div>
+          </article>
+        `;
+      }).join('');
+    }
+
+    function nl2br(str){ return str.replace(/\n/g, '<br>'); }
+    function escapeHtml(str){
+      return str.replace(/[&<>"']/g, m =>
+        ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])
+      );
+    }
+
+    // 4) CRUD: Create/Update via form submit
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const now = new Date().toISOString();
+      const payload = {
+        title: titleEl.value.trim(),
+        content: contEl.value.trim(),
+        updatedAt: now,
+      };
+      if (!payload.title && !payload.content) return;
+
+      try {
+        if (idEl.value) {
+          // update existing
+          const current = await db.get(idEl.value);
+          const updated = { ...current, ...payload };
+          await db.put(updated);
+        } else {
+          // create new
+          await db.put({
+            _id: 'note:' + cryptoRandomId(),
+            ...payload,
+            createdAt: now
+          });
+        }
+        clearForm();
+      } catch (err) {
+        console.error(err);
+        alert('Save failed: ' + (err.message || err));
+      }
+    });
+
+    function cryptoRandomId() {
+      // good enough for demo; use crypto if available
+      if (window.crypto?.getRandomValues) {
+        const arr = new Uint32Array(4);
+        window.crypto.getRandomValues(arr);
+        return Array.from(arr, n => n.toString(16)).join('');
+      }
+      return Math.random().toString(16).slice(2) + Date.now().toString(16);
+    }
+
+    // 5) Edit/Delete buttons (event delegation)
+    listEl.addEventListener('click', async (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      const card = e.target.closest('.card');
+      const id = card?.dataset?.id;
+      if (!id) return;
+
+      const action = btn.dataset.action;
+      if (action === 'edit') {
+        try {
+          const doc = await db.get(id);
+          idEl.value = doc._id;
+          revEl.value = doc._rev;
+          titleEl.value = doc.title || '';
+          contEl.value = doc.content || '';
+          formTitleEl.textContent = 'Edit note';
+          editHintEl.textContent = `Editing ${doc._id}`;
+          titleEl.focus();
+        } catch (err) {
+          alert('Load failed: ' + (err.message || err));
+        }
+      } else if (action === 'delete') {
+        if (!confirm('Delete this note?')) return;
+        try {
+          const doc = await db.get(id);
+          await db.remove(doc);
+        } catch (err) {
+          alert('Delete failed: ' + (err.message || err));
+        }
+      }
+    });
+
+    function clearForm() {
+      idEl.value = '';
+      revEl.value = '';
+      titleEl.value = '';
+      contEl.value = '';
+      formTitleEl.textContent = 'Create note';
+      editHintEl.textContent = '';
+    }
+
+    resetBtn.addEventListener('click', clearForm);
+    refreshBtn.addEventListener('click', renderList);
+
+    // 6) Live local UI updates via change feed
+    db.changes({ since: 'now', live: true, include_docs: true })
+      .on('change', renderList)
+      .on('error', err => console.warn('changes error', err));
+
+    // Initial render
+    renderList();
+
+    // 7) Two-way live sync with retry
+    let syncHandler = null;
+
+    function startSync() {
+      try {
+        syncHandler = PouchDB.sync(db, remote, { live: true, retry: true })
+          .on('change', info => {
+            syncEl.textContent = 'syncing…';
+            syncEl.className = 'pill ok';
+          })
+          .on('paused', err => {
+            // either paused due to up-to-date or connection lost
+            if (err) {
+              syncEl.textContent = 'sync paused (error)';
+              syncEl.className = 'pill pause';
+            } else {
+              syncEl.textContent = 'up to date';
+              syncEl.className = 'pill ok';
+            }
+          })
+          .on('active', () => {
+            syncEl.textContent = 'sync active…';
+            syncEl.className = 'pill ok';
+          })
+          .on('denied', err => {
+            syncEl.textContent = 'sync denied';
+            syncEl.className = 'pill bad';
+            console.error('Sync denied', err);
+          })
+          .on('error', err => {
+            syncEl.textContent = 'sync error';
+            syncEl.className = 'pill bad';
+            console.error('Sync error', err);
+          });
+      } catch (e) {
+        console.error(e);
+        syncEl.textContent = 'sync failed';
+        syncEl.className = 'pill bad';
+      }
+    }
+
+    function stopSync() {
+      if (syncHandler?.cancel) syncHandler.cancel();
+      syncEl.textContent = 'sync idle';
+      syncEl.className = 'pill pause';
+    }
+
+    // Start/stop sync based on connectivity
+    function refreshSync() {
+      if (navigator.onLine) {
+        startSync();
+      } else {
+        stopSync();
+      }
+    }
+    window.addEventListener('online', refreshSync);
+    window.addEventListener('offline', refreshSync);
+    refreshSync();
+
+    // 8) Optional: create remote DB if missing (first write will create if CouchDB allows)
+    // You can also explicitly ensure existence by remote.info() or remote.put(); kept minimal for demo.
+  </script>
+</body>
+</html>

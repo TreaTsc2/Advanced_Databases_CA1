@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>PouchDB ↔ CouchDB: Air Pollution Demo</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script src="https://unpkg.com/pouchdb@7.3.1/dist/pouchdb.min.js"></script>
+  <style>
+    :root { --bg:#0f172a; --panel:#111827; --muted:#94a3b8; --text:#e5e7eb; --accent:#22c55e; --warn:#f59e0b; --err:#ef4444; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); }
+    header { padding: 18px 16px; border-bottom:1px solid #1f2937; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+    header h1 { margin:0; font-size:18px; font-weight:600; }
+    .status { display:flex; gap:10px; align-items:center; font-size:14px; color:var(--muted); }
+    .pill { padding:2px 8px; border-radius:999px; font-weight:600; }
+    .ok { background:#052e1a; color:#86efac; }
+    .pause { background:#2a1a05; color:#facc15; }
+    .bad { background:#3b0a0a; color:#fca5a5; }
+    main { max-width:900px; margin: 24px auto; padding: 0 16px; display:grid; gap:16px; grid-template-columns: 1fr; }
+    form { background:var(--panel); border:1px solid #1f2937; border-radius:14px; padding:14px; display:grid; gap:10px; }
+    input { width:100%; background:#0b1220; border:1px solid #1f2937; color:var(--text); border-radius:10px; padding:10px; font-size:14px; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; }
+    button { appearance:none; border:none; border-radius:10px; padding:10px 12px; font-weight:600; cursor:pointer; }
+    .primary { background:var(--accent); color:#052e1a; }
+    .ghost { background:#0b1220; color:var(--muted); border:1px solid #1f2937; }
+    .danger { background:var(--err); color:#fff; }
+    .cards { display:grid; gap:12px; }
+    .card { background:var(--panel); border:1px solid #1f2937; border-radius:14px; padding:12px; display:grid; gap:8px; }
+    .card h3 { margin:0; font-size:16px; }
+    .meta { font-size:12px; color:var(--muted); }
+    .empty { color:var(--muted); text-align:center; padding:30px; border:1px dashed #1f2937; border-radius:14px; }
+    .hint { font-size:12px; color:var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Offline-First Air Pollution (PouchDB ▶ CouchDB)</h1>
+    <div class="status">
+      <span id="net" class="pill pause">checking network…</span>
+      <span id="sync" class="pill pause">sync idle</span>
+      <span class="hint">Works offline, syncs automatically when back online.</span>
+    </div>
+  </header>
+
+  <main>
+    <form id="dataForm" autocomplete="off">
+      <h2 id="formTitle">Add Reading</h2>
+      <input type="text" id="city" placeholder="City" required />
+      <input type="text" id="pollutant" placeholder="Pollutant (e.g. PM2.5)" required />
+      <input type="number" step="any" id="value" placeholder="Value" required />
+      <input id="country_code" placeholder="Country Code (e.g. HU)">
+    <input id="location" placeholder="Location">
+    <input id="source_name" placeholder="Source Name">
+    <input id="unit" placeholder="Unit (e.g. µg/m³)">
+    <input id="country_label" placeholder="Country Label (e.g. Hungary)">
+    <input id="lat" type="number" step="any" placeholder="Latitude">
+    <input id="lon" type="number" step="any" placeholder="Longitude">
+
+      <div class="row">
+        <button type="submit" class="primary" id="saveBtn">Save</button>
+        <button type="button" class="ghost" id="resetBtn" title="Clear form">Clear</button>
+        <span class="hint" id="editHint"></span>
+      </div>
+      <input type="hidden" id="_id" />
+      <input type="hidden" id="_rev" />
+    </form>
+
+    <section>
+      <div class="row" style="justify-content:space-between; align-items:center;">
+        <h2 style="margin:0; font-size:16px;">Recorded Readings</h2>
+        <button id="refreshBtn" class="ghost" title="Reload list">Refresh</button>
+      </div>
+
+      <div style="display:flex; justify-content:space-between; margin-bottom:10px;">
+  <button id="prevBtn" class="ghost">Prev</button>
+  <button id="nextBtn" class="ghost">Next</button>
+    </div>
+
+
+    <div style="display:flex; justify-content:space-between; margin-bottom:10px;">
+    <button id="prevBtn" class="ghost">Prev</button>
+    <button id="nextBtn" class="ghost">Next</button>
+    </div>
+
+
+
+
+      <div id="list" class="cards"></div>
+    </section>
+  </main>
+
+  <script>
+    const LOCAL_DB_NAME = 'airpollution_local';
+    const REMOTE_COUCH  = 'http://admin:12345@localhost:5984/airpollution';
+
+    const db = new PouchDB(LOCAL_DB_NAME);
+    const remote = new PouchDB(REMOTE_COUCH, { skip_setup: false });
+
+    const netEl = document.getElementById('net');
+    const syncEl = document.getElementById('sync');
+    const listEl = document.getElementById('list');
+    const form = document.getElementById('dataForm');
+    const cityEl = document.getElementById('city');
+    const polEl = document.getElementById('pollutant');
+    const valEl = document.getElementById('value');
+    const idEl = document.getElementById('_id');
+    const revEl = document.getElementById('_rev');
+    const editHintEl = document.getElementById('editHint');
+
+    function updateNetworkPill() {
+      if (navigator.onLine) {
+        netEl.textContent = 'online';
+        netEl.className = 'pill ok';
+      } else {
+        netEl.textContent = 'offline';
+        netEl.className = 'pill pause';
+      }
+    }
+    window.addEventListener('online', updateNetworkPill);
+    window.addEventListener('offline', updateNetworkPill);
+    updateNetworkPill();
+
+    async function renderList() {
+        let page = 0;
+        const limit = 10;
+
+      const res = await db.allDocs({
+        include_docs: true,
+        descending: false,
+        limit: limit,
+        skip: page * limit
+        });
+      if (!res.rows.length) {
+        listEl.innerHTML = `<div class="empty">No readings yet.</div>`;
+        return;
+      }
+      listEl.innerHTML = res.rows.map(row => {
+        const d = row.doc;
+        return `
+          <article class="card" data-id="${d._id}">
+            <h3>${d.city || '(unknown city)'}</h3>
+            <div>${d.pollutant || '(unknown pollutant)'} – <strong>${d.value ?? 'n/a'}</strong></div>
+            <div class="meta">_id: <code>${d._id}</code></div>
+            <div class="row">
+              <button class="ghost" data-action="edit">Edit</button>
+              <button class="danger" data-action="delete">Delete</button>
+            </div>
+          </article>
+        `;
+      }).join('');
+    }
+    
+
+document.getElementById('nextBtn').onclick = () => {
+  page++;
+  renderList();
+};
+
+document.getElementById('prevBtn').onclick = () => {
+  if (page > 0) page--;
+  renderList();
+};
+
+
+
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const now = new Date().toISOString();
+const payload = {
+  city: city.value,
+  pollutant: pollutant.value,
+  value: parseFloat(value.value),
+  country_code: country_code.value,
+  location: location.value,
+  source_name: source_name.value,
+  unit: unit.value,
+  country_label: country_label.value,
+  coordinates: {
+    lat: parseFloat(lat.value),
+    lon: parseFloat(lon.value)
+  },
+  last_updated: new Date().toISOString()
+};
+      if (!payload.city || !payload.pollutant || isNaN(payload.value)) return;
+
+      try {
+        if (idEl.value) {
+          const current = await db.get(idEl.value);
+          const updated = { ...current, ...payload };
+          await db.put(updated);
+        } else {
+          await db.put({
+            _id: 'reading:' + Date.now(),
+            ...payload,
+            createdAt: now
+          });
+        }
+        clearForm();
+      } catch (err) {
+        console.error(err);
+        alert('Save failed: ' + (err.message || err));
+      }
+    });
+
+    listEl.addEventListener('click', async (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      const card = e.target.closest('.card');
+      const id = card?.dataset?.id;
+      if (!id) return;
+
+      const action = btn.dataset.action;
+      if (action === 'edit') {
+        const doc = await db.get(id);
+        idEl.value = doc._id;
+        revEl.value = doc._rev;
+        cityEl.value = doc.city || '';
+        polEl.value = doc.pollutant || '';
+        valEl.value = doc.value || '';
+        editHintEl.textContent = `Editing ${doc._id}`;
+      } else if (action === 'delete') {
+        if (!confirm('Delete this reading?')) return;
+        const doc = await db.get(id);
+        await db.remove(doc);
+      }
+    });
+
+    function clearForm() {
+      idEl.value = '';
+      revEl.value = '';
+      cityEl.value = '';
+      polEl.value = '';
+      valEl.value = '';
+      editHintEl.textContent = '';
+    }
+
+    db.changes({ since: 'now', live: true, include_docs: true })
+      .on('change', renderList)
+      .on('error', err => console.warn('changes error', err));
+
+    renderList();
+
+    let syncHandler = null;
+    function startSync() {
+      syncHandler = PouchDB.sync(db, remote, { live: true, retry: true })
+        .on('change', () => { syncEl.textContent = 'syncing…'; syncEl.className = 'pill ok'; })
+        .on('paused', () => { syncEl.textContent = 'paused'; syncEl.className = 'pill pause'; })
+        .on('active', () => { syncEl.textContent = 'active'; syncEl.className = 'pill ok'; })
+        .on('error', () => { syncEl.textContent = 'error'; syncEl.className = 'pill bad'; });
+    }
+    function stopSync() {
+      if (syncHandler?.cancel) syncHandler.cancel();
+      syncEl.textContent = 'sync idle';
+      syncEl.className = 'pill pause';
+    }
+    function refreshSync() { navigator.onLine ? startSync() : stopSync(); }
+    window.addEventListener('online', refreshSync);
+    window.addEventListener('offline', refreshSync);
+    refreshSync();
+  </script>
+</body>
+</html>
